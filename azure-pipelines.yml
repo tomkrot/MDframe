@@ -1,0 +1,540 @@
+# M365DSC Export Framework - Azure DevOps Pipeline
+# Two parallel export jobs running on the same agent pool, each with a different component set.
+#
+# Job 1 (Set1): Identity & Security  - uses config/ExportSettings-Set1.psd1
+# Job 2 (Set2): Workloads & Collab   - uses config/ExportSettings-Set2.psd1
+#
+# Both jobs run the same Install -> Clean -> Export -> Compile -> Convert -> Publish flow
+# with different config files and output folders.
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - README.md
+      - docs/*
+
+schedules:
+  - cron: "0 2 * * *"
+    displayName: Daily Export
+    branches:
+      include:
+        - main
+    always: true
+
+parameters:
+  - name: forceExport
+    displayName: 'Force full export (ignore cache)'
+    type: boolean
+    default: false
+  - name: runSet1
+    displayName: 'Run Set 1 - Identity & Security'
+    type: boolean
+    default: true
+  - name: runSet2
+    displayName: 'Run Set 2 - Workloads & Collaboration'
+    type: boolean
+    default: true
+
+variables:
+  - group: M365DSC-Credentials
+  - name: m365dscVersion
+    value: 'latest'
+
+# ---------------------------------------------------------------------------
+#  PARALLELISM NOTE:
+#  Both jobs target the SAME pool. Azure DevOps schedules them on available
+#  agents. For true parallelism on ONE machine, register two agent instances
+#  (two agent services with different work folders on the same VM).
+#  With a single agent, Azure DevOps queues them back-to-back automatically.
+# ---------------------------------------------------------------------------
+
+pool:
+  vmImage: 'windows-latest'
+  # For self-hosted: uncomment and set your pool name
+  # name: 'M365DSC-AgentPool'
+
+stages:
+  # =========================================================================
+  #  STAGE 1: Parallel Export
+  # =========================================================================
+  - stage: Export
+    displayName: 'Export M365 Configuration'
+    jobs:
+
+      # ---------------------------------------------------------------------
+      #  JOB 1 - Identity & Security
+      # ---------------------------------------------------------------------
+      - job: ExportSet1
+        displayName: 'Export Set 1 - Identity & Security'
+        condition: eq('${{ parameters.runSet1 }}', true)
+        timeoutInMinutes: 120
+        variables:
+          setName: 'IdentitySecurity'
+          configFile: 'ExportSettings-Set1.psd1'
+          outputFolder: '$(Build.ArtifactStagingDirectory)/Set1-IdentitySecurity'
+
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: PowerShell@2
+            displayName: '[Set1] Display Environment Info'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Write-Host "=== Export Set 1: Identity & Security ===" -ForegroundColor Cyan
+                Write-Host "PowerShell Version: $($PSVersionTable.PSVersion)"
+                Write-Host "Agent: $env:AGENT_NAME"
+                Write-Host "Build: $(Build.BuildNumber)"
+                Write-Host "Config: $(configFile)"
+              pwsh: true
+
+          - task: PowerShell@2
+            displayName: '[Set1] Install Dependencies'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Install-Dependencies.ps1'
+              arguments: '-M365DSCVersion $(m365dscVersion)'
+              pwsh: true
+
+          - task: PowerShell@2
+            displayName: '[Set1] Clean DSC Aliases'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $dscAliases = @('sacfg', 'gcfg', 'tcfg', 'pbps', 'ulcm', 'glcm')
+                foreach ($alias in $dscAliases) {
+                    if (Get-Alias -Name $alias -ErrorAction SilentlyContinue) {
+                        Remove-Item -Path "Alias:$alias" -Force -ErrorAction SilentlyContinue
+                        Write-Host "Removed alias: $alias"
+                    }
+                }
+              pwsh: true
+
+          - task: PowerShell@2
+            displayName: '[Set1] Export M365 Configuration'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Export-M365Config.ps1'
+              arguments: >-
+                -ApplicationId "$(ApplicationId)"
+                -TenantId "$(TenantId)"
+                -CertificateThumbprint "$(CertificateThumbprint)"
+                -OutputPath "$(outputFolder)"
+                -ConfigPath "$(Build.SourcesDirectory)/config/$(configFile)"
+                -FileName "M365Config-Set1.ps1"
+              pwsh: true
+
+          - task: PowerShell@2
+            displayName: '[Set1] Compile to MOF'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Compile-MofFile.ps1'
+              arguments: >-
+                -ConfigurationPath "$(outputFolder)/M365Config-Set1.ps1"
+                -OutputPath "$(outputFolder)/MOF"
+              pwsh: true
+            condition: succeeded()
+
+          - task: PowerShell@2
+            displayName: '[Set1] Convert MOF to YAML'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Convert-MofToYaml.ps1'
+              arguments: >-
+                -MofPath "$(outputFolder)/MOF"
+                -OutputPath "$(outputFolder)/YAML"
+              pwsh: true
+            condition: succeeded()
+
+          - task: PowerShell@2
+            displayName: '[Set1] Generate Export Summary with Timing'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $of = "$(outputFolder)"
+
+                # Read timing report generated by Export-M365Config.ps1
+                $timingFile = Get-ChildItem -Path "$of/logs" -Filter "*_timing.json" -Recurse -EA SilentlyContinue | Select-Object -First 1
+                $timingData = $null
+                if ($timingFile) {
+                    $timingData = Get-Content $timingFile.FullName -Raw | ConvertFrom-Json
+                    # Copy timing report to artifact root for easy access
+                    Copy-Item $timingFile.FullName "$of/TimingReport-Set1.json"
+                    Write-Host "##[section]Resource Timing Report - Set 1" -ForegroundColor Cyan
+                    Write-Host "Total Duration: $($timingData.TotalDuration)"
+                    Write-Host "Average per resource: $($timingData.AverageDurationSec)s"
+                    Write-Host ""
+                    Write-Host "Top 10 Slowest Resources:"
+                    foreach ($r in $timingData.Top10Slowest) {
+                        Write-Host "  $($r.Component): $($r.Duration) [$($r.Status)]"
+                    }
+                }
+
+                $summary = @{
+                    SetName        = "$(setName)"
+                    ConfigFile     = "$(configFile)"
+                    ExportDate     = (Get-Date -Format "yyyy-MM-dd HH:mm:ss UTC")
+                    BuildNumber    = "$(Build.BuildNumber)"
+                    TenantId       = "$(TenantId)"
+                    PipelineUrl    = "$(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+                    Artifacts      = @{
+                        Configuration = (Test-Path "$of/M365Config-Set1.ps1")
+                        MOF           = (Test-Path "$of/MOF")
+                        YAML          = (Test-Path "$of/YAML")
+                        TimingReport  = (Test-Path "$of/TimingReport-Set1.json")
+                    }
+                    TimingSummary  = if ($timingData) {
+                        @{
+                            TotalDuration      = $timingData.TotalDuration
+                            TotalDurationSec   = $timingData.TotalDurationSec
+                            TotalComponents    = $timingData.TotalComponents
+                            Succeeded          = $timingData.Succeeded
+                            Failed             = $timingData.Failed
+                            AverageDurationSec = $timingData.AverageDurationSec
+                        }
+                    } else { $null }
+                }
+                $summary | ConvertTo-Json -Depth 5 | Out-File "$of/ExportSummary-Set1.json" -Encoding UTF8
+                Write-Host ($summary | ConvertTo-Json -Depth 5)
+              pwsh: true
+            condition: always()
+
+          - task: PublishBuildArtifacts@1
+            displayName: '[Set1] Publish Configuration'
+            inputs:
+              PathtoPublish: '$(outputFolder)'
+              ArtifactName: 'M365-Set1-IdentitySecurity-$(Build.BuildNumber)'
+              publishLocation: 'Container'
+            condition: succeeded()
+
+      # ---------------------------------------------------------------------
+      #  JOB 2 - Workloads & Collaboration
+      # ---------------------------------------------------------------------
+      - job: ExportSet2
+        displayName: 'Export Set 2 - Workloads & Collaboration'
+        condition: eq('${{ parameters.runSet2 }}', true)
+        timeoutInMinutes: 120
+        variables:
+          setName: 'WorkloadsCollaboration'
+          configFile: 'ExportSettings-Set2.psd1'
+          outputFolder: '$(Build.ArtifactStagingDirectory)/Set2-WorkloadsCollaboration'
+
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: PowerShell@2
+            displayName: '[Set2] Display Environment Info'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Write-Host "=== Export Set 2: Workloads & Collaboration ===" -ForegroundColor Cyan
+                Write-Host "PowerShell Version: $($PSVersionTable.PSVersion)"
+                Write-Host "Agent: $env:AGENT_NAME"
+                Write-Host "Build: $(Build.BuildNumber)"
+                Write-Host "Config: $(configFile)"
+              pwsh: true
+
+          - task: PowerShell@2
+            displayName: '[Set2] Install Dependencies'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Install-Dependencies.ps1'
+              arguments: '-M365DSCVersion $(m365dscVersion)'
+              pwsh: true
+
+          - task: PowerShell@2
+            displayName: '[Set2] Clean DSC Aliases'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $dscAliases = @('sacfg', 'gcfg', 'tcfg', 'pbps', 'ulcm', 'glcm')
+                foreach ($alias in $dscAliases) {
+                    if (Get-Alias -Name $alias -ErrorAction SilentlyContinue) {
+                        Remove-Item -Path "Alias:$alias" -Force -ErrorAction SilentlyContinue
+                        Write-Host "Removed alias: $alias"
+                    }
+                }
+              pwsh: true
+
+          - task: PowerShell@2
+            displayName: '[Set2] Export M365 Configuration'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Export-M365Config.ps1'
+              arguments: >-
+                -ApplicationId "$(ApplicationId)"
+                -TenantId "$(TenantId)"
+                -CertificateThumbprint "$(CertificateThumbprint)"
+                -OutputPath "$(outputFolder)"
+                -ConfigPath "$(Build.SourcesDirectory)/config/$(configFile)"
+                -FileName "M365Config-Set2.ps1"
+              pwsh: true
+
+          - task: PowerShell@2
+            displayName: '[Set2] Compile to MOF'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Compile-MofFile.ps1'
+              arguments: >-
+                -ConfigurationPath "$(outputFolder)/M365Config-Set2.ps1"
+                -OutputPath "$(outputFolder)/MOF"
+              pwsh: true
+            condition: succeeded()
+
+          - task: PowerShell@2
+            displayName: '[Set2] Convert MOF to YAML'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Convert-MofToYaml.ps1'
+              arguments: >-
+                -MofPath "$(outputFolder)/MOF"
+                -OutputPath "$(outputFolder)/YAML"
+              pwsh: true
+            condition: succeeded()
+
+          - task: PowerShell@2
+            displayName: '[Set2] Generate Export Summary with Timing'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $of = "$(outputFolder)"
+
+                $timingFile = Get-ChildItem -Path "$of/logs" -Filter "*_timing.json" -Recurse -EA SilentlyContinue | Select-Object -First 1
+                $timingData = $null
+                if ($timingFile) {
+                    $timingData = Get-Content $timingFile.FullName -Raw | ConvertFrom-Json
+                    Copy-Item $timingFile.FullName "$of/TimingReport-Set2.json"
+                    Write-Host "##[section]Resource Timing Report - Set 2" -ForegroundColor Cyan
+                    Write-Host "Total Duration: $($timingData.TotalDuration)"
+                    Write-Host "Average per resource: $($timingData.AverageDurationSec)s"
+                    Write-Host ""
+                    Write-Host "Top 10 Slowest Resources:"
+                    foreach ($r in $timingData.Top10Slowest) {
+                        Write-Host "  $($r.Component): $($r.Duration) [$($r.Status)]"
+                    }
+                }
+
+                $summary = @{
+                    SetName        = "$(setName)"
+                    ConfigFile     = "$(configFile)"
+                    ExportDate     = (Get-Date -Format "yyyy-MM-dd HH:mm:ss UTC")
+                    BuildNumber    = "$(Build.BuildNumber)"
+                    TenantId       = "$(TenantId)"
+                    PipelineUrl    = "$(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+                    Artifacts      = @{
+                        Configuration = (Test-Path "$of/M365Config-Set2.ps1")
+                        MOF           = (Test-Path "$of/MOF")
+                        YAML          = (Test-Path "$of/YAML")
+                        TimingReport  = (Test-Path "$of/TimingReport-Set2.json")
+                    }
+                    TimingSummary  = if ($timingData) {
+                        @{
+                            TotalDuration      = $timingData.TotalDuration
+                            TotalDurationSec   = $timingData.TotalDurationSec
+                            TotalComponents    = $timingData.TotalComponents
+                            Succeeded          = $timingData.Succeeded
+                            Failed             = $timingData.Failed
+                            AverageDurationSec = $timingData.AverageDurationSec
+                        }
+                    } else { $null }
+                }
+                $summary | ConvertTo-Json -Depth 5 | Out-File "$of/ExportSummary-Set2.json" -Encoding UTF8
+                Write-Host ($summary | ConvertTo-Json -Depth 5)
+              pwsh: true
+            condition: always()
+
+          - task: PublishBuildArtifacts@1
+            displayName: '[Set2] Publish Configuration'
+            inputs:
+              PathtoPublish: '$(outputFolder)'
+              ArtifactName: 'M365-Set2-WorkloadsCollaboration-$(Build.BuildNumber)'
+              publishLocation: 'Container'
+            condition: succeeded()
+
+  # =========================================================================
+  #  STAGE 2: Consolidation (runs after BOTH parallel jobs complete)
+  # =========================================================================
+  - stage: Consolidate
+    displayName: 'Consolidate Export Results'
+    dependsOn: Export
+    condition: succeededOrFailed()
+    jobs:
+      - job: MergeSummaries
+        displayName: 'Merge Export Summaries & Generate Delta'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Set 1 Artifacts'
+            inputs:
+              buildType: 'current'
+              downloadType: 'specific'
+              artifactName: 'M365-Set1-IdentitySecurity-$(Build.BuildNumber)'
+              downloadPath: '$(Build.ArtifactStagingDirectory)/download'
+            condition: succeededOrFailed()
+            continueOnError: true
+
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Set 2 Artifacts'
+            inputs:
+              buildType: 'current'
+              downloadType: 'specific'
+              artifactName: 'M365-Set2-WorkloadsCollaboration-$(Build.BuildNumber)'
+              downloadPath: '$(Build.ArtifactStagingDirectory)/download'
+            condition: succeededOrFailed()
+            continueOnError: true
+
+          - task: PowerShell@2
+            displayName: 'Create Consolidated Summary with Timing'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $downloadDir = "$(Build.ArtifactStagingDirectory)/download"
+                $consolidatedDir = "$(Build.ArtifactStagingDirectory)/consolidated"
+                New-Item -ItemType Directory -Path $consolidatedDir -Force | Out-Null
+
+                $sets = @()
+                $allTiming = @()
+
+                # Load Set 1 summary + timing
+                $s1Path = Get-ChildItem -Path $downloadDir -Filter "ExportSummary-Set1.json" -Recurse -EA SilentlyContinue | Select-Object -First 1
+                if ($s1Path) {
+                    $sets += (Get-Content $s1Path.FullName -Raw | ConvertFrom-Json)
+                    Write-Host "Set 1 summary loaded" -ForegroundColor Green
+                } else {
+                    Write-Host "Set 1 summary NOT found" -ForegroundColor Yellow
+                }
+                $t1 = Get-ChildItem -Path $downloadDir -Filter "TimingReport-Set1.json" -Recurse -EA SilentlyContinue | Select-Object -First 1
+                if ($t1) {
+                    $t1Data = Get-Content $t1.FullName -Raw | ConvertFrom-Json
+                    $allTiming += $t1Data.AllResources
+                    Copy-Item $t1.FullName "$consolidatedDir/TimingReport-Set1.json"
+                }
+
+                # Load Set 2 summary + timing
+                $s2Path = Get-ChildItem -Path $downloadDir -Filter "ExportSummary-Set2.json" -Recurse -EA SilentlyContinue | Select-Object -First 1
+                if ($s2Path) {
+                    $sets += (Get-Content $s2Path.FullName -Raw | ConvertFrom-Json)
+                    Write-Host "Set 2 summary loaded" -ForegroundColor Green
+                } else {
+                    Write-Host "Set 2 summary NOT found" -ForegroundColor Yellow
+                }
+                $t2 = Get-ChildItem -Path $downloadDir -Filter "TimingReport-Set2.json" -Recurse -EA SilentlyContinue | Select-Object -First 1
+                if ($t2) {
+                    $t2Data = Get-Content $t2.FullName -Raw | ConvertFrom-Json
+                    $allTiming += $t2Data.AllResources
+                    Copy-Item $t2.FullName "$consolidatedDir/TimingReport-Set2.json"
+                }
+
+                # Merge timing across both sets
+                $mergedTiming = $allTiming | Sort-Object { [double]$_.DurationSec } -Descending
+                $avgAll = 0
+                if ($mergedTiming.Count -gt 0) {
+                    $avgAll = [math]::Round(($mergedTiming | Measure-Object -Property DurationSec -Average).Average, 2)
+                }
+
+                $consolidated = @{
+                    PipelineRun        = "$(Build.BuildNumber)"
+                    TenantId           = "$(TenantId)"
+                    Timestamp          = (Get-Date -Format "yyyy-MM-dd HH:mm:ss UTC")
+                    PipelineUrl        = "$(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+                    TotalSets          = $sets.Count
+                    Sets               = $sets
+                    CombinedTiming     = @{
+                        TotalResources     = $mergedTiming.Count
+                        AverageDurationSec = $avgAll
+                        Top15Slowest       = @($mergedTiming | Select-Object -First 15)
+                        FailedResources    = @($mergedTiming | Where-Object { $_.Status -eq 'Failed' })
+                        AllResources       = @($mergedTiming)
+                    }
+                }
+
+                $outFile = Join-Path $consolidatedDir "ConsolidatedSummary.json"
+                $consolidated | ConvertTo-Json -Depth 10 | Out-File $outFile -Encoding UTF8
+
+                # Print combined timing table
+                Write-Host ""
+                Write-Host "##[section]Combined Resource Timing (all sets, slowest first)"
+                Write-Host ("-" * 80)
+                $hdr = "{0,-50} {1,12} {2,8}" -f "Component","Duration","Status"
+                Write-Host $hdr
+                Write-Host ("-" * 80)
+                foreach ($e in ($mergedTiming | Select-Object -First 20)) {
+                    Write-Host ("{0,-50} {1,12} {2,8}" -f $e.Component, $e.Duration, $e.Status)
+                }
+                if ($mergedTiming.Count -gt 20) {
+                    Write-Host "  ... and $($mergedTiming.Count - 20) more (see ConsolidatedSummary.json)"
+                }
+                Write-Host ("-" * 80)
+                Write-Host "Average: ${avgAll}s across $($mergedTiming.Count) resources"
+
+                if ($consolidated.CombinedTiming.FailedResources.Count -gt 0) {
+                    Write-Host ""
+                    Write-Host "##[warning]Failed Resources:"
+                    foreach ($f in $consolidated.CombinedTiming.FailedResources) {
+                        Write-Host "  $($f.Component): $($f.Error)"
+                    }
+                }
+              pwsh: true
+            condition: always()
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Consolidated Summary'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)/consolidated'
+              ArtifactName: 'M365-ConsolidatedSummary-$(Build.BuildNumber)'
+              publishLocation: 'Container'
+            condition: always()
+
+          # -----------------------------------------------------------------
+          #  DELTA REPORT: Compare current export against previous run
+          # -----------------------------------------------------------------
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Previous Run - Set 1 Baseline'
+            inputs:
+              buildType: 'specific'
+              project: '$(System.TeamProjectId)'
+              pipeline: '$(System.DefinitionId)'
+              buildVersionToDownload: 'latestFromBranch'
+              branchName: 'refs/heads/main'
+              tags: ''
+              downloadType: 'specific'
+              artifactName: 'M365-Set1-IdentitySecurity-*'
+              downloadPath: '$(Build.ArtifactStagingDirectory)/previous'
+              checkDownloadedFiles: true
+            condition: always()
+            continueOnError: true
+
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Previous Run - Set 2 Baseline'
+            inputs:
+              buildType: 'specific'
+              project: '$(System.TeamProjectId)'
+              pipeline: '$(System.DefinitionId)'
+              buildVersionToDownload: 'latestFromBranch'
+              branchName: 'refs/heads/main'
+              tags: ''
+              downloadType: 'specific'
+              artifactName: 'M365-Set2-WorkloadsCollaboration-*'
+              downloadPath: '$(Build.ArtifactStagingDirectory)/previous'
+              checkDownloadedFiles: true
+            condition: always()
+            continueOnError: true
+
+          - task: PowerShell@2
+            displayName: 'Generate Delta Report'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/New-DeltaReport.ps1'
+              arguments: >-
+                -CurrentExportPath "$(Build.ArtifactStagingDirectory)/download"
+                -PreviousExportPath "$(Build.ArtifactStagingDirectory)/previous"
+                -OutputPath "$(Build.ArtifactStagingDirectory)/delta"
+              pwsh: true
+            condition: always()
+            continueOnError: true
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Delta Report'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)/delta'
+              ArtifactName: 'M365-DeltaReport-$(Build.BuildNumber)'
+              publishLocation: 'Container'
+            condition: and(always(), eq(variables['Agent.OS'], 'Windows_NT'))

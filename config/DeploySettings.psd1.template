@@ -1,0 +1,74 @@
+@{
+    # =========================================================================
+    # DEPLOYMENT SETTINGS
+    # =========================================================================
+    # Configuration for deploying an exported M365DSC configuration to a
+    # target tenant. Used by Prepare-TargetConfig.ps1 and the deployment
+    # pipeline.
+    #
+    # Copy this file to DeploySettings.psd1 and fill in your values.
+    # NEVER commit credentials (secrets, thumbprints) to source control.
+    # Use Azure DevOps Variable Groups or Key Vault for sensitive values.
+    # =========================================================================
+
+    # --- Source Tenant (where the export came from) -----------------------
+    # These values are used for find-and-replace in the exported PS1.
+    # Get them from the original ExportSummary JSON or your export pipeline.
+
+    SourceTenantId              = '00000000-0000-0000-0000-000000000000'  # Source tenant GUID
+    SourceApplicationId         = '00000000-0000-0000-0000-000000000000'  # Source app registration GUID
+    SourceCertificateThumbprint = 'AABBCCDD1122334455667788AABBCCDD11223344'
+    SourceDomain                = 'sourcetenant.onmicrosoft.com'
+
+    # --- Target Tenant (where the config will be deployed) ----------------
+
+    TargetTenantId              = '11111111-1111-1111-1111-111111111111'  # Target tenant GUID
+    TargetApplicationId         = '11111111-1111-1111-1111-111111111111'  # Target app registration GUID
+    TargetCertificateThumbprint = 'EEFF00112233445566778899AABBCCDDEEFF0011'
+    TargetDomain                = 'targettenant.onmicrosoft.com'
+
+    # If using secret-based auth instead of certificate (not recommended for production):
+    # TargetApplicationSecret   = ''   # Use Variable Group instead
+
+    # --- Domain Mappings --------------------------------------------------
+    # Map custom domains from source to target tenant.
+    # Keys = source domain, Values = target domain.
+    # The onmicrosoft.com mapping is handled by SourceDomain/TargetDomain above.
+
+    DomainMappings = @{
+        # 'contoso.com'      = 'fabrikam.com'
+        # 'mail.contoso.com' = 'mail.fabrikam.com'
+    }
+
+    # --- Deployment Exclusions --------------------------------------------
+    # Resources to exclude from deployment. These are IN ADDITION to the
+    # built-in exclusions (AADServicePrincipal, AADApplication, etc.)
+    # which are always excluded because they are tenant-specific.
+
+    ExcludeFromDeployment = @(
+        # High-volume resources that should be handled separately
+        # 'AADGroup'
+        # 'AADUser'
+        # 'EXOSharedMailbox'
+
+        # Tenant-specific settings that need manual configuration
+        # 'EXOAcceptedDomain'          # Domains must already exist in target
+        # 'SPOSite'                    # Sites may differ between tenants
+        # 'SPOTenantCdnEnabled'        # CDN setup may differ
+
+        # Resources with license dependencies
+        # 'IntuneDeviceCompliancePolicyWindows10'  # Requires Intune license
+        # 'IntuneDeviceConfigurationPolicyWindows10'
+    )
+
+    # --- Deployment Behavior ----------------------------------------------
+
+    # Which sets to deploy (matches SetName in ExportSettings-Set*.psd1)
+    DeploySets = @('IdentitySecurity', 'WorkloadsCollaboration')
+
+    # Deploy mode: 'Plan' for dry-run, 'Apply' to push changes
+    DefaultMode = 'Plan'
+
+    # Maximum time for DSC configuration to apply (minutes)
+    MaxWaitMinutes = 60
+}

@@ -1,0 +1,342 @@
+# M365DSC Deployment Pipeline
+# Applies exported configurations from the export pipeline to a target tenant.
+#
+# Workflow:
+#   1. Download exported artifacts from the latest export pipeline run
+#   2. Prepare: Rewrite credentials and domain references for target tenant
+#   3. Plan: Compile to MOF and run Test-DscConfiguration (dry run)
+#   4. Apply (manual gate): Push configuration changes to target tenant
+#   5. Verify: Re-test to confirm compliance
+#
+# This pipeline should be triggered MANUALLY or via a release gate
+# after reviewing the Plan stage output.
+
+trigger: none  # Manual trigger only - never auto-deploy
+
+parameters:
+  - name: deployMode
+    displayName: 'Deployment Mode'
+    type: string
+    default: Plan
+    values:
+      - Plan
+      - Apply
+  - name: exportBuildNumber
+    displayName: 'Export pipeline build number (leave empty for latest)'
+    type: string
+    default: ''
+  - name: deploySet1
+    displayName: 'Deploy Set 1 - Identity & Security'
+    type: boolean
+    default: true
+  - name: deploySet2
+    displayName: 'Deploy Set 2 - Workloads & Collaboration'
+    type: boolean
+    default: true
+  - name: forceApply
+    displayName: 'Skip confirmation prompt (for automated runs)'
+    type: boolean
+    default: false
+
+variables:
+  - group: M365DSC-Target-Credentials
+    # Required variables in this group:
+    #   TargetApplicationId
+    #   TargetTenantId
+    #   TargetCertificateThumbprint (or TargetApplicationSecret)
+  - group: M365DSC-Source-Credentials
+    # Required variables:
+    #   SourceTenantId
+    #   SourceApplicationId
+    #   SourceCertificateThumbprint
+    #   SourceDomain
+    #   TargetDomain
+  - name: m365dscVersion
+    value: 'latest'
+  - name: exportPipelineId
+    value: ''  # Set to the definition ID of your export pipeline
+
+pool:
+  vmImage: 'windows-latest'
+
+stages:
+  # =========================================================================
+  #  STAGE 1: Prepare - Download artifacts and rewrite for target tenant
+  # =========================================================================
+  - stage: Prepare
+    displayName: 'Prepare Configuration for Target'
+    jobs:
+      - job: PrepareConfig
+        displayName: 'Download & Rewrite Configuration'
+        steps:
+          - checkout: self
+
+          # Install M365DSC
+          - task: PowerShell@2
+            displayName: 'Install Dependencies'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Install-Dependencies.ps1'
+              arguments: '-M365DSCVersion $(m365dscVersion)'
+              pwsh: true
+
+          # Download Set 1 from export pipeline
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Set 1 Export'
+            condition: eq('${{ parameters.deploySet1 }}', 'true')
+            inputs:
+              buildType: 'specific'
+              project: '$(System.TeamProjectId)'
+              pipeline: '$(exportPipelineId)'
+              buildVersionToDownload: ${{ if eq(parameters.exportBuildNumber, '') }}:
+                'latestFromBranch'
+              ${{ if ne(parameters.exportBuildNumber, '') }}:
+                'specific'
+              buildId: ${{ parameters.exportBuildNumber }}
+              branchName: 'refs/heads/main'
+              downloadType: 'specific'
+              artifactName: 'M365-Set1-IdentitySecurity-*'
+              downloadPath: '$(Build.ArtifactStagingDirectory)/source'
+            continueOnError: true
+
+          # Download Set 2 from export pipeline
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Set 2 Export'
+            condition: eq('${{ parameters.deploySet2 }}', 'true')
+            inputs:
+              buildType: 'specific'
+              project: '$(System.TeamProjectId)'
+              pipeline: '$(exportPipelineId)'
+              buildVersionToDownload: ${{ if eq(parameters.exportBuildNumber, '') }}:
+                'latestFromBranch'
+              ${{ if ne(parameters.exportBuildNumber, '') }}:
+                'specific'
+              buildId: ${{ parameters.exportBuildNumber }}
+              branchName: 'refs/heads/main'
+              downloadType: 'specific'
+              artifactName: 'M365-Set2-WorkloadsCollaboration-*'
+              downloadPath: '$(Build.ArtifactStagingDirectory)/source'
+            continueOnError: true
+
+          # Generate DeploySettings.psd1 dynamically from Variable Groups
+          - task: PowerShell@2
+            displayName: 'Generate Deploy Settings'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $deployDir = "$(Build.ArtifactStagingDirectory)/deploy"
+                New-Item -ItemType Directory -Path $deployDir -Force | Out-Null
+
+                $settings = @"
+                @{
+                    SourceTenantId              = '$(SourceTenantId)'
+                    SourceApplicationId         = '$(SourceApplicationId)'
+                    SourceCertificateThumbprint = '$(SourceCertificateThumbprint)'
+                    SourceDomain                = '$(SourceDomain)'
+                    TargetTenantId              = '$(TargetTenantId)'
+                    TargetApplicationId         = '$(TargetApplicationId)'
+                    TargetCertificateThumbprint = '$(TargetCertificateThumbprint)'
+                    TargetDomain                = '$(TargetDomain)'
+                    DomainMappings              = @{}
+                    ExcludeFromDeployment       = @()
+                    DefaultMode                 = '${{ parameters.deployMode }}'
+                    MaxWaitMinutes              = 60
+                }
+                "@
+
+                $settingsPath = Join-Path $deployDir "DeploySettings.psd1"
+                $settings | Out-File $settingsPath -Encoding UTF8
+                Write-Host "Deploy settings written to $settingsPath"
+              pwsh: true
+
+          # Prepare Set 1 for target tenant
+          - task: PowerShell@2
+            displayName: 'Prepare Set 1 for Target'
+            condition: eq('${{ parameters.deploySet1 }}', 'true')
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Prepare-TargetConfig.ps1'
+              arguments: >-
+                -SourceConfigPath "$(Build.ArtifactStagingDirectory)/source/*Set1*/M365Config-Set1.ps1"
+                -OutputPath "$(Build.ArtifactStagingDirectory)/deploy/M365Config-Set1-Target.ps1"
+                -DeploySettingsPath "$(Build.ArtifactStagingDirectory)/deploy/DeploySettings.psd1"
+              pwsh: true
+            continueOnError: true
+
+          # Prepare Set 2 for target tenant
+          - task: PowerShell@2
+            displayName: 'Prepare Set 2 for Target'
+            condition: eq('${{ parameters.deploySet2 }}', 'true')
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Prepare-TargetConfig.ps1'
+              arguments: >-
+                -SourceConfigPath "$(Build.ArtifactStagingDirectory)/source/*Set2*/M365Config-Set2.ps1"
+                -OutputPath "$(Build.ArtifactStagingDirectory)/deploy/M365Config-Set2-Target.ps1"
+                -DeploySettingsPath "$(Build.ArtifactStagingDirectory)/deploy/DeploySettings.psd1"
+              pwsh: true
+            continueOnError: true
+
+          # Publish prepared configs as artifacts
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Prepared Configs'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)/deploy'
+              ArtifactName: 'M365-Deploy-Prepared-$(Build.BuildNumber)'
+              publishLocation: 'Container'
+            condition: always()
+
+  # =========================================================================
+  #  STAGE 2: Plan - Dry run (always runs)
+  # =========================================================================
+  - stage: Plan
+    displayName: 'Plan - Drift Detection'
+    dependsOn: Prepare
+    jobs:
+      - job: PlanSet1
+        displayName: 'Plan Set 1 - Identity & Security'
+        condition: eq('${{ parameters.deploySet1 }}', 'true')
+        steps:
+          - checkout: self
+
+          - task: PowerShell@2
+            displayName: 'Install Dependencies'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Install-Dependencies.ps1'
+              arguments: '-M365DSCVersion $(m365dscVersion)'
+              pwsh: true
+
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Prepared Config'
+            inputs:
+              buildType: 'current'
+              artifactName: 'M365-Deploy-Prepared-$(Build.BuildNumber)'
+              downloadPath: '$(Build.ArtifactStagingDirectory)'
+
+          - task: PowerShell@2
+            displayName: 'Plan Set 1 Deployment'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Deploy-M365Config.ps1'
+              arguments: >-
+                -ConfigPath "$(Build.ArtifactStagingDirectory)/M365-Deploy-Prepared-$(Build.BuildNumber)/M365Config-Set1-Target.ps1"
+                -Mode Plan
+                -OutputPath "$(Build.ArtifactStagingDirectory)/plan-set1"
+                -ApplicationId "$(TargetApplicationId)"
+                -TenantId "$(TargetTenantId)"
+                -CertificateThumbprint "$(TargetCertificateThumbprint)"
+              pwsh: true
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Plan Report - Set 1'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)/plan-set1'
+              ArtifactName: 'M365-Deploy-Plan-Set1-$(Build.BuildNumber)'
+              publishLocation: 'Container'
+            condition: always()
+
+      - job: PlanSet2
+        displayName: 'Plan Set 2 - Workloads & Collaboration'
+        condition: eq('${{ parameters.deploySet2 }}', 'true')
+        steps:
+          - checkout: self
+
+          - task: PowerShell@2
+            displayName: 'Install Dependencies'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Install-Dependencies.ps1'
+              arguments: '-M365DSCVersion $(m365dscVersion)'
+              pwsh: true
+
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Prepared Config'
+            inputs:
+              buildType: 'current'
+              artifactName: 'M365-Deploy-Prepared-$(Build.BuildNumber)'
+              downloadPath: '$(Build.ArtifactStagingDirectory)'
+
+          - task: PowerShell@2
+            displayName: 'Plan Set 2 Deployment'
+            inputs:
+              filePath: '$(Build.SourcesDirectory)/scripts/Deploy-M365Config.ps1'
+              arguments: >-
+                -ConfigPath "$(Build.ArtifactStagingDirectory)/M365-Deploy-Prepared-$(Build.BuildNumber)/M365Config-Set2-Target.ps1"
+                -Mode Plan
+                -OutputPath "$(Build.ArtifactStagingDirectory)/plan-set2"
+                -ApplicationId "$(TargetApplicationId)"
+                -TenantId "$(TargetTenantId)"
+                -CertificateThumbprint "$(TargetCertificateThumbprint)"
+              pwsh: true
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Plan Report - Set 2'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)/plan-set2'
+              ArtifactName: 'M365-Deploy-Plan-Set2-$(Build.BuildNumber)'
+              publishLocation: 'Container'
+            condition: always()
+
+  # =========================================================================
+  #  STAGE 3: Apply - Push changes (only when deployMode = Apply)
+  # =========================================================================
+  - stage: Apply
+    displayName: 'Apply Configuration to Target'
+    dependsOn: Plan
+    condition: and(succeeded(), eq('${{ parameters.deployMode }}', 'Apply'))
+    jobs:
+      - deployment: ApplyConfig
+        displayName: 'Apply to Target Tenant'
+        environment: 'M365-Target-Production'  # Requires approval in Azure DevOps
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: PowerShell@2
+                  displayName: 'Install Dependencies'
+                  inputs:
+                    filePath: '$(Build.SourcesDirectory)/scripts/Install-Dependencies.ps1'
+                    arguments: '-M365DSCVersion $(m365dscVersion)'
+                    pwsh: true
+
+                - task: DownloadBuildArtifacts@1
+                  displayName: 'Download Prepared Config'
+                  inputs:
+                    buildType: 'current'
+                    artifactName: 'M365-Deploy-Prepared-$(Build.BuildNumber)'
+                    downloadPath: '$(Build.ArtifactStagingDirectory)'
+
+                - task: PowerShell@2
+                  displayName: 'Apply Set 1'
+                  condition: eq('${{ parameters.deploySet1 }}', 'true')
+                  inputs:
+                    filePath: '$(Build.SourcesDirectory)/scripts/Deploy-M365Config.ps1'
+                    arguments: >-
+                      -ConfigPath "$(Build.ArtifactStagingDirectory)/M365-Deploy-Prepared-$(Build.BuildNumber)/M365Config-Set1-Target.ps1"
+                      -Mode Apply
+                      -OutputPath "$(Build.ArtifactStagingDirectory)/apply-set1"
+                      -ApplicationId "$(TargetApplicationId)"
+                      -TenantId "$(TargetTenantId)"
+                      -CertificateThumbprint "$(TargetCertificateThumbprint)"
+                      -Force
+                    pwsh: true
+
+                - task: PowerShell@2
+                  displayName: 'Apply Set 2'
+                  condition: eq('${{ parameters.deploySet2 }}', 'true')
+                  inputs:
+                    filePath: '$(Build.SourcesDirectory)/scripts/Deploy-M365Config.ps1'
+                    arguments: >-
+                      -ConfigPath "$(Build.ArtifactStagingDirectory)/M365-Deploy-Prepared-$(Build.BuildNumber)/M365Config-Set2-Target.ps1"
+                      -Mode Apply
+                      -OutputPath "$(Build.ArtifactStagingDirectory)/apply-set2"
+                      -ApplicationId "$(TargetApplicationId)"
+                      -TenantId "$(TargetTenantId)"
+                      -CertificateThumbprint "$(TargetCertificateThumbprint)"
+                      -Force
+                    pwsh: true
+
+                - task: PublishBuildArtifacts@1
+                  displayName: 'Publish Apply Results'
+                  inputs:
+                    PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+                    ArtifactName: 'M365-Deploy-Apply-$(Build.BuildNumber)'
+                    publishLocation: 'Container'
+                  condition: always()
