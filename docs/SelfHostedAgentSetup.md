@@ -152,7 +152,7 @@ This step installs approximately 30-40 dependent modules (Microsoft.Graph.*, Exc
 ### 3.3 Install Additional Modules
 
 ```powershell
-# YAML validation (used by Convert-MofToYaml.ps1)
+# YAML validation (used by Convert-DscToYaml.ps1)
 Install-Module -Name powershell-yaml -Scope AllUsers -Force
 
 # Verify all critical modules

@@ -11,7 +11,7 @@ This framework provides two pipelines:
 **Export Pipeline** (`azure-pipelines.yml`) — captures your tenant's M365 configuration daily:
 1. Export M365 tenant configuration using dynamic workload discovery with per-resource timing
 2. Compile the exported PowerShell configuration to MOF format
-3. Convert MOF files to human-readable YAML with syntax validation
+3. Parse DSC exports directly to per-resource-type YAML using DSCParser
 4. Compare current export against previous baseline (delta report)
 5. Store all outputs as versioned artifacts in Azure DevOps
 
@@ -36,7 +36,7 @@ This framework provides two pipelines:
   | Clean DSC Aliases         |         | Download Set 2 artifacts  |
   | Export w/ retry + timing  |         | Merge timing summaries    |
   | Compile -> MOF            |         | Download previous run     |
-  | Convert -> YAML + validate|         | Generate Delta Report     |
+  | Convert -> YAML (DSCParser) |         | Generate Delta Report     |
   | Publish artifacts         |         | Publish consolidated +    |
   +---------------------------+         |   delta artifacts         |
                                         +---------------------------+
@@ -64,20 +64,21 @@ This framework provides two pipelines:
 ```
 M365DSC-ExportFramework/
 +-- README.md                              # This file
-+-- azure-pipelines.yml                    # Export pipeline (parallel jobs + delta)
++-- azure-pipelines.yml                    # Export pipeline (parallel jobs + delta + GitOps)
 +-- azure-pipelines-deploy.yml             # Deployment pipeline (Plan + Apply)
 +-- .gitignore
 +-- config/
 |   +-- ExportSettings-Set1.psd1           # Workloads: AAD, SC
 |   +-- ExportSettings-Set2.psd1           # Workloads: EXO, SPO, Teams, Intune, etc.
-|   +-- DeploySettings.psd1.template       # Template for cross-tenant deployment
+|   +-- RequiredModules.psd1              # Dependency lock file (pinned versions)
+|   +-- DeploySettings.psd1.template       # Template for local deployment reference
 +-- scripts/
-|   +-- Install-Dependencies.ps1           # M365DSC module installation
+|   +-- Install-Dependencies.ps1           # Lock-file-aware dependency installer
 |   +-- Export-M365Config.ps1              # Per-resource export with timing + retry
 |   +-- Compile-MofFile.ps1               # PS1 -> MOF compilation
-|   +-- Convert-MofToYaml.ps1             # MOF -> YAML conversion + validation
+|   +-- Convert-DscToYaml.ps1              # DSCParser-based YAML conversion (per-resource-type)
 |   +-- New-DeltaReport.ps1               # Delta report via New-M365DSCDeltaReport
-|   +-- Prepare-TargetConfig.ps1          # Rewrite config for target tenant
+|   +-- Prepare-TargetConfig.ps1          # AST-based config rewriting for target tenant
 |   +-- Deploy-M365Config.ps1             # Compile, test, and apply to target
 +-- docs/
 |   +-- SelfHostedAgentSetup.md           # Agent provisioning guide (start here)
@@ -150,7 +151,19 @@ All errors and warnings use `##vso[task.logissue]` commands, making failures vis
 
 ### YAML Validation
 
-After MOF-to-YAML conversion, a validation step checks every output file using the `powershell-yaml` module (with structural fallback if unavailable). Invalid files are flagged with `##vso[task.logissue type=warning]`.
+After DSC-to-YAML conversion, a validation step checks every output file using the `powershell-yaml` module (with structural fallback if unavailable). Invalid files are flagged with `##vso[task.logissue type=warning]`.
+
+### DSCParser Integration
+
+YAML generation uses Microsoft's [DSCParser](https://github.com/microsoft/DSCParser) module (2.7M+ downloads, MIT license) to parse `.ps1` DSC export files directly via PowerShell AST. This correctly handles nested CIM instances, multi-line string values, and complex Intune resource structures that regex-based MOF parsers miss. DSCParser is the same module Microsoft365DSC uses internally for blueprints and reporting. Output is split into per-resource-type YAML files (e.g., `AADConditionalAccessPolicy.yaml`, `EXOTransportRule.yaml`) for GitOps-friendly diffs. A regex-based MOF fallback is available via the `-MofPath` parameter for environments without DSCParser.
+
+### GitOps State Backend
+
+After the Consolidate stage generates the delta report, it commits all YAML files to a `tenant-state` branch in the repository. This provides a native Git audit trail — every configuration change becomes a commit with timestamp, build number, and pipeline link. Engineers can review daily changes via standard Pull Requests or `git diff` instead of parsing HTML delta reports. Requires `persistCredentials: true` on the checkout step and the Build Service identity needs Contribute permission on the repo.
+
+### Strict Dependency Locking
+
+The `config/RequiredModules.psd1` manifest pins exact versions of Microsoft365DSC and all ~25 critical sub-modules (Microsoft.Graph.*, ExchangeOnlineManagement, MicrosoftTeams, PnP.PowerShell, etc.). When this file is present, `Install-Dependencies.ps1` installs these exact versions and skips `Update-M365DSCDependencies` entirely — guaranteeing identical module stacks between export and deployment environments. The marker file includes a SHA-256 hash of the lock file, so any version change triggers a full reinstall. To update: modify versions in the manifest, commit, and the next pipeline run picks them up.
 
 ### Pipeline Artifacts
 
@@ -158,10 +171,11 @@ Each export run produces:
 
 | Artifact | Contents |
 |----------|----------|
-| `M365-Set1-IdentitySecurity-{BuildNumber}` | Set 1 exported PS1, MOF, YAML, timing report |
-| `M365-Set2-WorkloadsCollaboration-{BuildNumber}` | Set 2 exported PS1, MOF, YAML, timing report |
+| `M365-Set1-IdentitySecurity-{BuildNumber}` | Set 1 exported PS1, MOF, per-resource-type YAML, timing report |
+| `M365-Set2-WorkloadsCollaboration-{BuildNumber}` | Set 2 exported PS1, MOF, per-resource-type YAML, timing report |
 | `M365-ConsolidatedSummary-{BuildNumber}` | Merged timing, combined summary from both sets |
 | `M365-DeltaReport-{BuildNumber}` | HTML delta report vs previous run |
+| `tenant-state` branch | Git-committed YAML state with full audit trail |
 
 ---
 
@@ -169,7 +183,7 @@ Each export run produces:
 
 Exported configurations can be deployed to a different tenant using the deployment workflow:
 
-1. **Prepare** (`Prepare-TargetConfig.ps1`): Rewrites all TenantId, ApplicationId, CertificateThumbprint, and domain references to target tenant values. Excludes tenant-specific resources (app registrations, service principals). Supports custom domain mappings.
+1. **Prepare** (`Prepare-TargetConfig.ps1`): Uses PowerShell AST to parse the exported PS1 and rewrite TenantId, ApplicationId, CertificateThumbprint, and domain references only within string literal values — never in comments, variable names, or code structure. All credentials are passed as script parameters (sourced from pipeline environment variables at runtime); no credentials are written to disk. Automatically excludes tenant-specific resources.
 
 2. **Plan** (`Deploy-M365Config.ps1 -Mode Plan`): Compiles to MOF and runs `Test-DscConfiguration` to show exactly what would change — no modifications are made. Produces a JSON drift report.
 
@@ -182,33 +196,36 @@ For full setup instructions including the API permissions matrix, certificate se
 ### Quick Start (Local Deployment)
 
 ```powershell
-# 1. Copy and fill in target tenant values
-Copy-Item config/DeploySettings.psd1.template config/DeploySettings.psd1
-# Edit DeploySettings.psd1 with your source and target tenant details
-
-# 2. Prepare the exported config for target
+# 1. Prepare the exported config — all credentials as parameters
 .\scripts\Prepare-TargetConfig.ps1 `
     -SourceConfigPath ".\artifacts\M365Config-Set1.ps1" `
     -OutputPath ".\deploy\M365Config-Set1-Target.ps1" `
-    -DeploySettingsPath ".\config\DeploySettings.psd1"
+    -SourceTenantId "SOURCE-TENANT-GUID" `
+    -TargetTenantId "TARGET-TENANT-GUID" `
+    -SourceApplicationId "SOURCE-APP-ID" `
+    -TargetApplicationId "TARGET-APP-ID" `
+    -SourceCertificateThumbprint "SOURCE-THUMBPRINT" `
+    -TargetCertificateThumbprint "TARGET-THUMBPRINT" `
+    -SourceDomain "source.onmicrosoft.com" `
+    -TargetDomain "target.onmicrosoft.com"
 
-# 3. Plan (dry run)
+# 2. Plan (dry run)
 .\scripts\Deploy-M365Config.ps1 `
     -ConfigPath ".\deploy\M365Config-Set1-Target.ps1" `
     -Mode Plan -OutputPath ".\deploy\plan" `
     -ApplicationId "TARGET-APP-ID" `
-    -TenantId "TARGET-TENANT-ID" `
+    -TenantId "TARGET-TENANT-GUID" `
     -CertificateThumbprint "TARGET-THUMBPRINT"
 
-# 4. Review drift report
+# 3. Review drift report
 Get-Content .\deploy\plan\logs\drift_report.json | ConvertFrom-Json | Format-List
 
-# 5. Apply (after reviewing plan output)
+# 4. Apply (after reviewing plan output)
 .\scripts\Deploy-M365Config.ps1 `
     -ConfigPath ".\deploy\M365Config-Set1-Target.ps1" `
     -Mode Apply -OutputPath ".\deploy\apply" `
     -ApplicationId "TARGET-APP-ID" `
-    -TenantId "TARGET-TENANT-ID" `
+    -TenantId "TARGET-TENANT-GUID" `
     -CertificateThumbprint "TARGET-THUMBPRINT" -Force
 ```
 

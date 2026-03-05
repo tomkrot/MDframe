@@ -331,10 +331,31 @@ Disconnect-ExchangeOnline -Confirm:$false
 
 ```powershell
 # Step 1: Prepare the exported config for target tenant
+# All credentials passed as parameters — nothing written to disk
 .\scripts\Prepare-TargetConfig.ps1 `
     -SourceConfigPath ".\artifacts\M365Config-Set1.ps1" `
     -OutputPath ".\deploy\M365Config-Set1-Target.ps1" `
-    -DeploySettingsPath ".\config\DeploySettings.psd1"
+    -SourceTenantId "SOURCE-TENANT-GUID" `
+    -TargetTenantId "TARGET-TENANT-GUID" `
+    -SourceApplicationId "SOURCE-APP-ID" `
+    -TargetApplicationId "TARGET-APP-ID" `
+    -SourceCertificateThumbprint "SOURCE-THUMBPRINT" `
+    -TargetCertificateThumbprint "TARGET-THUMBPRINT" `
+    -SourceDomain "source.onmicrosoft.com" `
+    -TargetDomain "target.onmicrosoft.com"
+
+# Optional: add custom domain mappings and extra exclusions
+.\scripts\Prepare-TargetConfig.ps1 `
+    -SourceConfigPath ".\artifacts\M365Config-Set1.ps1" `
+    -OutputPath ".\deploy\M365Config-Set1-Target.ps1" `
+    -SourceTenantId "SOURCE-TENANT-GUID" `
+    -TargetTenantId "TARGET-TENANT-GUID" `
+    -SourceApplicationId "SOURCE-APP-ID" `
+    -TargetApplicationId "TARGET-APP-ID" `
+    -SourceDomain "source.onmicrosoft.com" `
+    -TargetDomain "target.onmicrosoft.com" `
+    -DomainMappingsJson '{"contoso.com":"fabrikam.com"}' `
+    -ExcludeFromDeploymentJson '["AADGroup","EXOSharedMailbox"]'
 
 # Step 2: Plan (dry run) - see what would change
 .\scripts\Deploy-M365Config.ps1 `
@@ -342,8 +363,8 @@ Disconnect-ExchangeOnline -Confirm:$false
     -Mode Plan `
     -OutputPath ".\deploy\plan-output" `
     -ApplicationId "TARGET-APP-ID" `
-    -TenantId "TARGET-TENANT-ID" `
-    -CertificateThumbprint "THUMBPRINT"
+    -TenantId "TARGET-TENANT-GUID" `
+    -CertificateThumbprint "TARGET-THUMBPRINT"
 
 # Step 3: Review the drift report
 Get-Content ".\deploy\plan-output\logs\drift_report.json" | ConvertFrom-Json | Format-List
@@ -354,14 +375,14 @@ Get-Content ".\deploy\plan-output\logs\drift_report.json" | ConvertFrom-Json | F
     -Mode Apply `
     -OutputPath ".\deploy\apply-output" `
     -ApplicationId "TARGET-APP-ID" `
-    -TenantId "TARGET-TENANT-ID" `
-    -CertificateThumbprint "THUMBPRINT" `
+    -TenantId "TARGET-TENANT-GUID" `
+    -CertificateThumbprint "TARGET-THUMBPRINT" `
     -Force
 ```
 
 ### 5.2 Pipeline Deployment (Azure DevOps)
 
-1. **Create Variable Groups:**
+1. **Create Variable Groups** (credentials stay in Variable Groups, never written to disk):
    - `M365DSC-Source-Credentials`: SourceTenantId, SourceApplicationId, SourceCertificateThumbprint, SourceDomain, TargetDomain
    - `M365DSC-Target-Credentials`: TargetApplicationId, TargetTenantId, TargetCertificateThumbprint
 
@@ -492,9 +513,11 @@ For initial deployment to a new tenant, consider deploying one workload set at a
 
 | File | Purpose |
 |------|---------|
-| `scripts/Prepare-TargetConfig.ps1` | Rewrites exported PS1 for target tenant |
+| `scripts/Prepare-TargetConfig.ps1` | AST-based config rewriting for target tenant (parameter-driven) |
 | `scripts/Deploy-M365Config.ps1` | Compiles MOF, tests, and applies to target |
-| `config/DeploySettings.psd1.template` | Template for target tenant settings |
+| `scripts/Convert-DscToYaml.ps1` | DSCParser-based YAML conversion (per-resource-type output) |
+| `config/RequiredModules.psd1` | Dependency lock file (pinned module versions) |
+| `config/DeploySettings.psd1.template` | Reference template for local deployment values |
 | `azure-pipelines-deploy.yml` | Azure DevOps deployment pipeline |
 | `docs/DeploymentGuide.md` | This document |
 | `docs/SelfHostedAgentSetup.md` | Self-hosted agent provisioning guide |

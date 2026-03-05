@@ -137,11 +137,11 @@ stages:
             condition: succeeded()
 
           - task: PowerShell@2
-            displayName: '[Set1] Convert MOF to YAML'
+            displayName: '[Set1] Convert DSC to YAML (DSCParser)'
             inputs:
-              filePath: '$(Build.SourcesDirectory)/scripts/Convert-MofToYaml.ps1'
+              filePath: '$(Build.SourcesDirectory)/scripts/Convert-DscToYaml.ps1'
               arguments: >-
-                -MofPath "$(outputFolder)/MOF"
+                -DscScriptPath "$(outputFolder)/M365Config-Set1.ps1"
                 -OutputPath "$(outputFolder)/YAML"
               pwsh: true
             condition: succeeded()
@@ -280,11 +280,11 @@ stages:
             condition: succeeded()
 
           - task: PowerShell@2
-            displayName: '[Set2] Convert MOF to YAML'
+            displayName: '[Set2] Convert DSC to YAML (DSCParser)'
             inputs:
-              filePath: '$(Build.SourcesDirectory)/scripts/Convert-MofToYaml.ps1'
+              filePath: '$(Build.SourcesDirectory)/scripts/Convert-DscToYaml.ps1'
               arguments: >-
-                -MofPath "$(outputFolder)/MOF"
+                -DscScriptPath "$(outputFolder)/M365Config-Set2.ps1"
                 -OutputPath "$(outputFolder)/YAML"
               pwsh: true
             condition: succeeded()
@@ -361,6 +361,7 @@ stages:
         steps:
           - checkout: self
             fetchDepth: 0
+            persistCredentials: true
 
           - task: DownloadBuildArtifacts@1
             displayName: 'Download Set 1 Artifacts'
@@ -538,3 +539,106 @@ stages:
               ArtifactName: 'M365-DeltaReport-$(Build.BuildNumber)'
               publishLocation: 'Container'
             condition: and(always(), eq(variables['Agent.OS'], 'Windows_NT'))
+
+          # -----------------------------------------------------------------
+          #  GITOPS: Commit YAML state to tenant-state branch
+          # -----------------------------------------------------------------
+          - task: PowerShell@2
+            displayName: 'Commit Tenant State to Git'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $downloadDir = "$(Build.ArtifactStagingDirectory)/download"
+                $stateDir    = "$(Build.SourcesDirectory)/tenant-state"
+                $buildNum    = "$(Build.BuildNumber)"
+                $tenantId    = "$(TenantId)"
+
+                Write-Host "##[section]GitOps: Committing tenant state" -ForegroundColor Cyan
+
+                # Create state directory structure
+                $yamlTarget = Join-Path $stateDir "yaml"
+                $metaTarget = Join-Path $stateDir "metadata"
+                foreach ($d in @($yamlTarget, $metaTarget)) {
+                    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+                }
+
+                # Copy YAML files from both sets into state directory
+                $yamlCount = 0
+                $yamlSources = Get-ChildItem -Path $downloadDir -Directory -EA SilentlyContinue
+
+                foreach ($setDir in $yamlSources) {
+                    $yamlDir = Join-Path $setDir.FullName "YAML"
+                    if (Test-Path $yamlDir) {
+                        $yamlFiles = Get-ChildItem -Path $yamlDir -Filter "*.yaml" -EA SilentlyContinue
+                        foreach ($yf in $yamlFiles) {
+                            Copy-Item $yf.FullName $yamlTarget -Force
+                            $yamlCount++
+                        }
+                    }
+
+                    # Copy summaries and timing reports to metadata
+                    $jsonFiles = Get-ChildItem -Path $setDir.FullName -Filter "*.json" -EA SilentlyContinue
+                    foreach ($jf in $jsonFiles) {
+                        Copy-Item $jf.FullName $metaTarget -Force
+                    }
+                }
+
+                Write-Host "Staged $yamlCount YAML file(s) for commit" -ForegroundColor Green
+
+                if ($yamlCount -eq 0) {
+                    Write-Host "##vso[task.logissue type=warning;]No YAML files found to commit"
+                    Write-Host "Skipping git commit — no YAML files to stage" -ForegroundColor Yellow
+                    return
+                }
+
+                # Write snapshot metadata
+                @{
+                    BuildNumber  = $buildNum
+                    TenantId     = $tenantId
+                    CommittedAt  = (Get-Date -Format "yyyy-MM-dd HH:mm:ss UTC")
+                    YAMLFiles    = $yamlCount
+                    PipelineUrl  = "$(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+                } | ConvertTo-Json | Out-File "$metaTarget/snapshot.json" -Encoding UTF8
+
+                # Configure git
+                Set-Location "$(Build.SourcesDirectory)"
+                git config user.email "m365dsc-pipeline@noreply.azure.com"
+                git config user.name "M365DSC Export Pipeline"
+
+                # Checkout or create the tenant-state branch
+                $branchName = "tenant-state"
+                $remoteBranch = git ls-remote --heads origin $branchName 2>$null
+                if ($remoteBranch) {
+                    git fetch origin $branchName
+                    git checkout $branchName
+                    # Merge incoming state directory
+                    Copy-Item -Path "$yamlTarget/*" -Destination (Join-Path (Get-Location) "tenant-state/yaml/") -Force -Recurse -EA SilentlyContinue
+                    Copy-Item -Path "$metaTarget/*" -Destination (Join-Path (Get-Location) "tenant-state/metadata/") -Force -Recurse -EA SilentlyContinue
+                } else {
+                    git checkout --orphan $branchName
+                    git rm -rf . 2>$null
+                    # Set up directory structure on new branch
+                    New-Item -ItemType Directory -Path "tenant-state/yaml" -Force | Out-Null
+                    New-Item -ItemType Directory -Path "tenant-state/metadata" -Force | Out-Null
+                    Copy-Item -Path "$yamlTarget/*" -Destination "tenant-state/yaml/" -Force -Recurse
+                    Copy-Item -Path "$metaTarget/*" -Destination "tenant-state/metadata/" -Force -Recurse
+                }
+
+                # Stage and commit
+                git add tenant-state/
+                $status = git status --porcelain tenant-state/
+                if ($status) {
+                    $commitMsg = "M365DSC export: $buildNum`n`nTenant: $tenantId`nFiles: $yamlCount YAML`nPipeline: $(Build.BuildId)"
+                    git commit -m "$commitMsg"
+                    git push origin $branchName
+
+                    Write-Host "Committed $yamlCount file(s) to branch '$branchName'" -ForegroundColor Green
+                    Write-Host "View changes: $(System.TeamFoundationCollectionUri)$(System.TeamProject)/_git/$(Build.Repository.Name)?version=GB$branchName" -ForegroundColor Cyan
+                } else {
+                    Write-Host "No changes detected — tenant state unchanged" -ForegroundColor Green
+                }
+              pwsh: true
+            condition: always()
+            continueOnError: true
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)

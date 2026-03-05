@@ -10,7 +10,7 @@ Each job:
 3. Cleans DSC aliases
 4. Runs `Export-M365Config.ps1` with its own config file and output filename
 5. Compiles the export to MOF
-6. Converts MOF to YAML
+6. Converts DSC export to per-resource-type YAML (DSCParser)
 7. Publishes its artifacts independently
 
 A second stage (`Consolidate`) waits for both jobs to finish, then merges the summaries into a single artifact.

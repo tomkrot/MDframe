@@ -117,38 +117,16 @@ stages:
               downloadPath: '$(Build.ArtifactStagingDirectory)/source'
             continueOnError: true
 
-          # Generate DeploySettings.psd1 dynamically from Variable Groups
+          # Create deploy output directory
           - task: PowerShell@2
-            displayName: 'Generate Deploy Settings'
+            displayName: 'Create Deploy Directory'
             inputs:
               targetType: 'inline'
               script: |
-                $deployDir = "$(Build.ArtifactStagingDirectory)/deploy"
-                New-Item -ItemType Directory -Path $deployDir -Force | Out-Null
-
-                $settings = @"
-                @{
-                    SourceTenantId              = '$(SourceTenantId)'
-                    SourceApplicationId         = '$(SourceApplicationId)'
-                    SourceCertificateThumbprint = '$(SourceCertificateThumbprint)'
-                    SourceDomain                = '$(SourceDomain)'
-                    TargetTenantId              = '$(TargetTenantId)'
-                    TargetApplicationId         = '$(TargetApplicationId)'
-                    TargetCertificateThumbprint = '$(TargetCertificateThumbprint)'
-                    TargetDomain                = '$(TargetDomain)'
-                    DomainMappings              = @{}
-                    ExcludeFromDeployment       = @()
-                    DefaultMode                 = '${{ parameters.deployMode }}'
-                    MaxWaitMinutes              = 60
-                }
-                "@
-
-                $settingsPath = Join-Path $deployDir "DeploySettings.psd1"
-                $settings | Out-File $settingsPath -Encoding UTF8
-                Write-Host "Deploy settings written to $settingsPath"
+                New-Item -ItemType Directory -Path "$(Build.ArtifactStagingDirectory)/deploy" -Force | Out-Null
               pwsh: true
 
-          # Prepare Set 1 for target tenant
+          # Prepare Set 1 for target tenant — credentials passed as parameters, never written to disk
           - task: PowerShell@2
             displayName: 'Prepare Set 1 for Target'
             condition: eq('${{ parameters.deploySet1 }}', 'true')
@@ -157,7 +135,14 @@ stages:
               arguments: >-
                 -SourceConfigPath "$(Build.ArtifactStagingDirectory)/source/*Set1*/M365Config-Set1.ps1"
                 -OutputPath "$(Build.ArtifactStagingDirectory)/deploy/M365Config-Set1-Target.ps1"
-                -DeploySettingsPath "$(Build.ArtifactStagingDirectory)/deploy/DeploySettings.psd1"
+                -SourceTenantId "$(SourceTenantId)"
+                -TargetTenantId "$(TargetTenantId)"
+                -SourceApplicationId "$(SourceApplicationId)"
+                -TargetApplicationId "$(TargetApplicationId)"
+                -SourceCertificateThumbprint "$(SourceCertificateThumbprint)"
+                -TargetCertificateThumbprint "$(TargetCertificateThumbprint)"
+                -SourceDomain "$(SourceDomain)"
+                -TargetDomain "$(TargetDomain)"
               pwsh: true
             continueOnError: true
 
@@ -170,7 +155,14 @@ stages:
               arguments: >-
                 -SourceConfigPath "$(Build.ArtifactStagingDirectory)/source/*Set2*/M365Config-Set2.ps1"
                 -OutputPath "$(Build.ArtifactStagingDirectory)/deploy/M365Config-Set2-Target.ps1"
-                -DeploySettingsPath "$(Build.ArtifactStagingDirectory)/deploy/DeploySettings.psd1"
+                -SourceTenantId "$(SourceTenantId)"
+                -TargetTenantId "$(TargetTenantId)"
+                -SourceApplicationId "$(SourceApplicationId)"
+                -TargetApplicationId "$(TargetApplicationId)"
+                -SourceCertificateThumbprint "$(SourceCertificateThumbprint)"
+                -TargetCertificateThumbprint "$(TargetCertificateThumbprint)"
+                -SourceDomain "$(SourceDomain)"
+                -TargetDomain "$(TargetDomain)"
               pwsh: true
             continueOnError: true
 
